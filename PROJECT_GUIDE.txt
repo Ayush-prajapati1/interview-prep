@@ -1,0 +1,296 @@
+PROJECT GUIDE
+============
+
+Project purpose
+---------------
+This project is an AI-powered interview-preparation web application. A signed-in
+user supplies a job description and either a PDF resume or a short self-description.
+The application asks Google's Gemini model to prepare a job-specific report:
+match score, technical and behavioral interview questions with guidance, skill
+gaps, and a day-by-day preparation plan. Users can return to saved plans and
+generate a job-tailored resume PDF from a saved plan.
+
+The goal is interview preparation, not a live interview, video call, or real-time
+question-answering service. This purpose is inferred from the implemented pages
+and API behavior.
+
+Architecture at a glance
+------------------------
+The repository contains two separately run applications:
+
+  Frontend/   React single-page application, built and served by Vite
+  Backend/    Express HTTP API, connected to MongoDB and Google's Gemini API
+
+The browser renders the frontend (Vite's development server defaults to
+http://localhost:5173). The frontend sends HTTP requests to the backend (port
+3000 by default). The backend verifies the user's cookie, reads/writes MongoDB,
+and calls Gemini when AI-generated content is needed. Resume PDFs are rendered
+on the backend with Puppeteer.
+
+Typical request path:
+
+  Browser page/component
+      -> frontend hook and feature API service (Axios)
+      -> HTTP request, carrying the authentication cookie
+      -> Express middleware and route
+      -> controller
+      -> MongoDB model and/or AI service
+      -> JSON or PDF response
+      -> frontend context/state and rendered page or browser download
+
+There are eight registered HTTP endpoints: four authentication endpoints and
+four interview endpoints. These are HTTP API routes, not eight separate
+third-party APIs.
+
+HTTP API reference
+------------------
+Authentication endpoints (mounted under /api/auth):
+
+1. POST /api/auth/register
+   Public. Accepts JSON { name, email, password } (the controller also accepts
+   username as an alternative to name). Validates required fields, normalizes
+   name/email, checks for an existing user, hashes the password with bcrypt,
+   saves a User in MongoDB, and sets a signed JWT in an HttpOnly cookie. Returns
+   a success message and the public user fields (id, name, email).
+
+2. POST /api/auth/login
+   Public. Accepts JSON { email, password }. Finds the normalized email,
+   compares the supplied password with the stored bcrypt hash, and on success
+   sets the JWT cookie and returns the public user fields. Invalid credentials
+   produce an error response.
+
+3. POST /api/auth/logout
+   Public route. If a token cookie is present, saves its token in the blacklist
+   collection, clears the cookie, and returns a success message.
+
+4. GET /api/auth/get-me
+   Protected by authUser middleware. Checks the cookie and blacklist, verifies
+   the JWT, loads the current user, and returns public user fields. The frontend
+   calls this when the app starts to restore the signed-in session.
+
+Interview endpoints (mounted under /api/interview):
+
+5. POST /api/interview/
+   Protected. Accepts multipart/form-data with jobDescription, selfDescription,
+   and optional resume file under the field name "resume". A job description
+   and at least one of a PDF resume or non-empty self-description are required.
+   Multer keeps the uploaded file in memory and limits it to 5 MB; the controller
+   extracts PDF text, calls the AI service, saves the generated report for the
+   authenticated user, and returns it as JSON.
+
+6. GET /api/interview/report/:interviewId
+   Protected. Loads one report by its ID and authenticated user ID. Returns the
+   report or a not-found response.
+
+7. GET /api/interview/
+   Protected. Lists the authenticated user's reports, newest first. The list
+   omits resume and other large/detailed report fields to provide a summary.
+
+8. POST /api/interview/resume/pdf/:interviewReportId
+   Protected. Loads a saved report, asks the AI service to create HTML for a
+   tailored resume, renders the HTML to an A4 PDF with Puppeteer, and responds
+   with application/pdf for download. The frontend requests this as a binary
+   blob.
+
+Authentication and session handling
+-----------------------------------
+The frontend Axios clients set withCredentials so browser requests include and
+accept cookies. The backend CORS configuration allows credentials and defaults
+the permitted origin to http://localhost:5173; FRONTEND_URL can override it.
+
+The authentication cookie is named "token", is HttpOnly, expires after one day,
+uses SameSite=Lax, and is marked Secure in production. Its JWT contains the
+user ID. The auth middleware reads the cookie, checks the token blacklist, then
+verifies the JWT using jwt_secret before adding the decoded identity to req.user.
+Passwords are stored as bcrypt hashes, not plaintext. Logging out stores the
+token in MongoDB's blacklist collection and clears the browser cookie.
+
+Frontend-to-backend data flow
+-----------------------------
+1. Frontend/src/main.jsx mounts the React app into the #root element in
+   Frontend/index.html and imports the global stylesheet and App.
+2. App.jsx provides AuthProvider and InterviewProvider around the router.
+   AuthProvider calls getMe on startup; auth state then controls protected pages.
+3. app.routes.jsx maps /login and /register to public forms, / to the protected
+   home page, and /interview/:interviewId to a protected report page.
+4. Login.jsx and Register.jsx collect form values and call useAuth. useAuth calls
+   the auth API service, updates AuthContext, and the pages navigate to / on
+   success. The backend sets the cookie; the browser sends it on subsequent
+   requests.
+5. Home.jsx collects the job description, optional self-description, and
+   optional PDF. useInterview calls interview.api.js, which builds FormData and
+   posts it to the report-generation endpoint. The browser sends multipart data
+   and its cookie.
+6. The backend route applies authUser and Multer before calling the controller.
+   The controller checks the input, extracts PDF text when present, then calls
+   ai.service.js. The AI response is saved as an InterviewReport linked to
+   req.user.id, and its report object is returned to the frontend.
+7. useInterview stores the response in InterviewContext. Home navigates to the
+   report ID. On the report URL, useInterview reads interviewId from the router
+   and fetches that saved report. Interview.jsx displays the score, skill gaps,
+   questions, and preparation roadmap.
+8. The home page also fetches the signed-in user's report summaries and offers
+   links to reopen them. The Download Resume button asks the PDF endpoint for a
+   blob and triggers a browser download.
+
+Backend layers and stored data
+------------------------------
+Express app (Backend/app.js) configures CORS, JSON parsing, and cookie parsing,
+then mounts the auth and interview routers.
+
+Routes define HTTP methods/paths and middleware. Controllers implement request
+validation and orchestration. The auth controller uses the User and blacklist
+models. The interview controller uses the InterviewReport model, pdf-parse,
+and the AI service. The AI service defines the Gemini response shape and builds
+report/resume prompts; it also uses Puppeteer to convert generated resume HTML
+to PDF.
+
+MongoDB stores:
+  - User: name, email, and bcrypt password hash.
+  - blacklist: revoked JWT strings and timestamps.
+  - InterviewReport: owning user, original job/profile text, extracted resume
+    text when available, AI-generated score/questions/skill gaps/preparation
+    plan/title, and creation/update timestamps.
+
+For report generation, Gemini is asked for JSON conforming to fields defined in
+ai.service.js: matchScore, technicalQuestions, behavioralQuestions, skillGaps,
+preparationPlan, and title. Report persistence is defined separately in
+interviewReport.js. Resume generation asks Gemini for HTML, then Puppeteer
+produces the PDF bytes.
+
+File map and relationships
+--------------------------
+Repository root:
+  package.json / package-lock.json
+    The root package currently declares Axios only; there are no root-level
+    scripts that start both apps together.
+  .gitignore
+    Root ignore rules.
+  PROJECT_GUIDE.txt
+    This architecture and behavior guide.
+
+Backend:
+  Backend/package.json
+    Backend dependencies and scripts. "npm run dev" starts nodemon on
+    server.js; "npm run test:gemini" runs the AI service file.
+  Backend/server.js
+    Loads environment variables, connects to MongoDB through database.js,
+    imports app.js, and listens on port 3000.
+  Backend/app.js
+    Creates the Express app, configures CORS/body/cookie middleware, and mounts
+    auth.routes.js at /api/auth and interview.routes.js at /api/interview.
+  Backend/src/config/database.js
+    Connects Mongoose to MONGO_URL and terminates the process on connection
+    failure.
+  Backend/src/routes/auth.routes.js
+    Maps the four auth endpoints to auth.controller.js; get-me uses
+    auth.middleware.js.
+  Backend/src/routes/interview.routes.js
+    Maps the four interview endpoints to interviewController.js and applies
+    auth.middleware.js; generation also applies file.middleware.js.
+  Backend/src/controllers/auth.controller.js
+    Validates registration/login input, hashes and checks passwords, issues and
+    clears cookies, blacklists logout tokens, and returns the current user.
+  Backend/src/controllers/interviewController.js
+    Validates interview inputs, extracts uploaded PDF text, invokes ai.service.js,
+    persists/reads InterviewReport documents, and sends generated PDF responses.
+  Backend/src/middleware/auth.middleware.js
+    Verifies cookie JWTs and checks the token blacklist before protected handlers.
+  Backend/src/middleware/file.middleware.js
+    Configures in-memory Multer upload storage and the 5 MB file-size limit.
+  Backend/src/models/user-model.js
+    Mongoose User schema and model used by authentication.
+  Backend/src/models/blacklist.model.js
+    Mongoose schema/model for revoked tokens.
+  Backend/src/models/interviewReport.js
+    Mongoose schema/model for saved interview preparation reports.
+  Backend/src/services/ai.service.js
+    Gemini prompts, JSON response schema, temporary-service retry for report
+    generation, and HTML-to-PDF rendering using Puppeteer.
+  Backend/src/services/temp.js
+    Present but empty; it currently has no runtime behavior.
+
+Frontend:
+  Frontend/package.json
+    React/Vite dependencies and scripts. "npm run dev" starts Vite,
+    "npm run build" creates a production build, and "npm run lint" runs Oxlint.
+  Frontend/index.html
+    HTML shell with #root and the entry script /src/main.jsx.
+  Frontend/vite.config.js
+    Enables the React Vite plugin.
+  Frontend/src/main.jsx
+    Imports global styles and mounts App.jsx.
+  Frontend/src/App.jsx
+    Wraps the router with authentication and interview state providers.
+  Frontend/src/app.routes.jsx
+    Defines login, registration, protected home, and protected report routes.
+  Frontend/src/features/auth/auth.context.jsx
+    Owns authentication state and restores the session with getMe on mount.
+  Frontend/src/features/auth/authContext.js
+    Declares AuthContext, imported by the provider and useAuth hook.
+  Frontend/src/features/auth/hooks/useAuth.js
+    Provides login/register/logout actions to pages and updates auth context.
+  Frontend/src/features/auth/services/auth.api.js
+    Axios methods for the four auth endpoints; uses VITE_API_URL or defaults to
+    http://localhost:3000 and enables credentials.
+  Frontend/src/features/auth/components/Protected.jsx
+    Shows loading/errors, redirects unauthenticated users to /login, or renders
+    the protected page.
+  Frontend/src/features/auth/pages/Login.jsx and Register.jsx
+    Authentication forms connected to useAuth; auth.form.scss styles them.
+  Frontend/src/features/interview/Interview.context.jsx
+    Owns loading, current report, report list, and error state.
+  Frontend/src/features/interview/InterviewContext.js
+    Declares InterviewContext, used by the provider and interview hook.
+  Frontend/src/features/interview/hooks/useinterview.js
+    Combines the context with interview API calls; loads a report based on the
+    route parameter or loads the report list on the home route.
+  Frontend/src/features/interview/services/interview.api.js
+    Axios methods for report creation, report detail/list, and PDF download.
+  Frontend/src/features/interview/pages/Home.jsx
+    Collects the job/profile input, starts report generation, and shows recent
+    report summaries.
+  Frontend/src/features/interview/pages/Interview.jsx
+    Renders report tabs/sections, question cards, score, skill gaps, roadmap, and
+    resume-download action.
+  Frontend/src/features/auth/auth.form.scss
+    Login and registration form styles.
+  Frontend/src/features/interview/style/Home.scss
+    Home page and report-list styles.
+  Frontend/src/features/interview/style/interview.scss
+    Interview report page styles.
+  Frontend/src/style.scss
+    Global stylesheet imported by the app entry; sets page/root basics.
+  Frontend/src/index.css
+    Vite starter theme stylesheet, currently not imported by main.jsx.
+  Frontend/public/favicon.svg and icons.svg
+    Static public SVG assets.
+  Frontend/.gitignore, .oxlintrc.json
+    Frontend-specific ignore and lint configuration.
+
+Configuration and running locally
+----------------------------------
+Backend environment settings used by the code:
+  MONGO_URL                 MongoDB connection string (required).
+  jwt_secret                JWT signing/verifying secret (required for auth).
+  GOOGLE_GENAI_API_KEY      Google Gemini API key.
+  FRONTEND_URL              Optional allowed frontend origin for CORS.
+  NODE_ENV                  Controls the cookie Secure flag in production.
+
+Frontend:
+  VITE_API_URL              Optional API base URL used by the auth API service.
+
+Do not put real credentials in this document or commit them to source control.
+The backend and frontend have separate package manifests, so run their
+development commands from their respective directories:
+  Backend:  npm run dev
+  Frontend: npm run dev
+
+Implementation notes
+--------------------
+- The interview API service currently uses http://localhost:3000 directly,
+  whereas the auth API service supports VITE_API_URL. For a non-local backend,
+  both clients need to target the intended API host.
+- The frontend asks for PDF files only and the backend enforces a 5 MB upload
+  limit. The AI report and PDF operations depend on external Gemini service
+  availability and configured credentials.

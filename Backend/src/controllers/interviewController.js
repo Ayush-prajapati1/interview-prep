@@ -1,5 +1,5 @@
 const pdfParse = require("pdf-parse")
-const { generateInterviewReport, generateResumePdf } = require("../services/ai.service")
+const { generateInterviewReport, generateResumePdf, describeGeminiError } = require("../services/ai.service")
 const interviewReportModel = require("../models/interviewReport")
 
 
@@ -42,26 +42,9 @@ async function generateInterViewReportController(req, res) {
             jobDescription: jobDescription.trim()
         })
     } catch (error) {
-        console.error("Interview strategy generation failed:", {
-            status: error.status,
-            message: error.message
-        })
-
-        if (error.status === 503) {
-            return res.status(503).json({
-                message: "The AI service is temporarily unavailable. Please try again in a moment."
-            })
-        }
-
-        if (error.status === 429) {
-            return res.status(429).json({
-                message: "The AI service rate limit was reached. Please wait before trying again."
-            })
-        }
-
-        return res.status(502).json({
-            message: "The AI service could not generate your strategy. Please try again."
-        })
+        const { status, message } = describeGeminiError(error)
+        console.error("Interview strategy generation failed:", { providerStatus: error.status, message })
+        return res.status(status).json({ message })
     }
 
     const interviewReport = await interviewReportModel.create({
@@ -130,7 +113,14 @@ async function generateResumePdfController(req, res) {
 
     const { resume, jobDescription, selfDescription } = interviewReport
 
-    const pdfBuffer = await generateResumePdf({ resume, jobDescription, selfDescription })
+    let pdfBuffer
+    try {
+        pdfBuffer = await generateResumePdf({ resume, jobDescription, selfDescription })
+    } catch (error) {
+        const { status, message } = describeGeminiError(error)
+        console.error("Resume generation failed:", { providerStatus: error.status, message })
+        return res.status(status).json({ message })
+    }
 
     res.set({
         "Content-Type": "application/pdf",

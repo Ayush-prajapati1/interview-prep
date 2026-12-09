@@ -2,16 +2,24 @@ const { GoogleGenAI } = require("@google/genai")
 const { z } = require("zod")
 const { zodToJsonSchema } = require("zod-to-json-schema")
 const puppeteer = require("puppeteer")
-require("dotenv").config()
+require("../config/env")
 
-const ai = new GoogleGenAI({
-    apiKey: process.env.GOOGLE_GENAI_API_KEY
-})
+const apiKey = process.env.GOOGLE_GENAI_API_KEY?.trim()
+    || process.env.GOOGLE_API_KEY?.trim()
+    || process.env.GEMINI_API_KEY?.trim()
+const ai = apiKey ? new GoogleGenAI({ apiKey, enterprise: false }) : null
+const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.6-flash"
 
-async function generateContentWithRetry(options) {
+async function generateContentWithRetry({ contents, config }) {
+    if (!ai) {
+        const error = new Error("Gemini API key is missing")
+        error.code = "GEMINI_API_KEY_MISSING"
+        throw error
+    }
+
     for (let attempt = 0; ; attempt += 1) {
         try {
-            return await ai.models.generateContent(options)
+            return await ai.models.generateContent({ model, contents, config })
         } catch (error) {
             if (error.status !== 503 || attempt >= 2) {
                 throw error
@@ -20,6 +28,34 @@ async function generateContentWithRetry(options) {
             await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)))
         }
     }
+}
+
+function describeGeminiError(error) {
+    if (error.code === "GEMINI_API_KEY_MISSING") {
+        return { status: 503, message: "Gemini API key is missing. Set GOOGLE_GENAI_API_KEY in Backend/.env and restart the backend." }
+    }
+
+    if (error.status === 401 || error.status === 403 || /API_KEY_(INVALID|EXPIRED|[A-Z_]*BLOCKED)/.test(error.message)) {
+        return { status: 502, message: "Gemini rejected the API credentials. Check the key and its project permissions in Google AI Studio." }
+    }
+
+    if (error.status === 429) {
+        return { status: 429, message: "The Gemini project hit its quota or rate limit. Check its usage or try again later." }
+    }
+
+    if (error.status === 503) {
+        return { status: 503, message: "Gemini is temporarily unavailable. Please try again in a moment." }
+    }
+
+    if (error.status === 504) {
+        return { status: 504, message: "Gemini took too long to respond. Please try again." }
+    }
+
+    if (error.message === "fetch failed") {
+        return { status: 502, message: "The backend could not reach Gemini. Check its network and DNS connection." }
+    }
+
+    return { status: 502, message: "Gemini could not complete the request. Please try again." }
 }
 
 
@@ -60,7 +96,6 @@ async function generateInterviewReport({ resume, selfDescription, jobDescription
     delete responseJsonSchema.$schema
 
     const response = await generateContentWithRetry({
-        model: "gemini-3.8-flash",
         contents: prompt,
         config: {
             responseMimeType: "application/json",
@@ -116,8 +151,7 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
     const responseJsonSchema = zodToJsonSchema(resumePdfSchema)
     delete responseJsonSchema.$schema
 
-    const response = await ai.models.generateContent({
-        model: "gemini-3.8-flash",
+    const response = await generateContentWithRetry({
         contents: prompt,
         config: {
             responseMimeType: "application/json",
@@ -134,4 +168,29 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
 
 }
 
-module.exports = { generateInterviewReport, generateResumePdf }
+module.exports = { generateInterviewReport, generateResumePdf, describeGeminiError }
+
+if (require.main === module) {
+    generateContentWithRetry({
+        contents: "Return a JSON object with ok set to true.",
+        config: {
+            responseMimeType: "application/json",
+            responseJsonSchema: {
+                type: "object",
+                properties: { ok: { type: "boolean" } },
+                required: ["ok"],
+            },
+            httpOptions: { timeout: 60000 },
+        },
+    }).then(response => {
+        if (JSON.parse(response.text).ok !== true) {
+            throw new Error("Unexpected Gemini test response")
+        }
+        console.log(`Gemini API check passed (${model}).`)
+    }).catch(error => {
+        const { message } = describeGeminiError(error)
+        const detail = error.status || error.cause?.code
+        console.error(detail ? `${message} (${detail})` : message)
+        process.exitCode = 1
+    })
+}

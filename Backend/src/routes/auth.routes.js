@@ -17,4 +17,5 @@ authRouter.post('/login', authController.loginController);
 
 authRouter.post('/logout', authController.logoutController);
 authRouter.get("/get-me",authMiddleware.authUser,authController.getMeController);
+
 module.exports = authRouter;
