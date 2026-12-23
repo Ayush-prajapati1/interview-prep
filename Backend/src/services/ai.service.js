@@ -111,10 +111,15 @@ async function generateInterviewReport({ resume, selfDescription, jobDescription
 
 
 async function generatePdfFromHtml(htmlContent) {
-    const browser = await puppeteer.launch()
+    const browser = await puppeteer.launch({
+        args: process.env.RENDER ? ["--no-sandbox", "--disable-dev-shm-usage"] : []
+    })
     try {
         const page = await browser.newPage()
-        await page.setContent(htmlContent, { waitUntil: "networkidle0" })
+        await page.setJavaScriptEnabled(false)
+        await page.setRequestInterception(true)
+        page.on("request", request => request.url().startsWith("data:") ? request.continue() : request.abort())
+        await page.setContent(htmlContent, { waitUntil: "load" })
 
         return await page.pdf({
             format: "A4", margin: {

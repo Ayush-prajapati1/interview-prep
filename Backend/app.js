@@ -1,6 +1,7 @@
 require("./src/config/env");
 
 const express = require("express");
+const path = require("node:path");
 const cookieParser = require("cookie-parser");
 const cors = require("cors");
 
@@ -19,5 +20,13 @@ const interviewRouter = require("./src/routes/interview.routes");
 
 app.use("/api/auth", authRouter);
 app.use("/api/interview", interviewRouter);
+
+if (process.env.NODE_ENV === "production") {
+    const dist = path.resolve(__dirname, "../Frontend/dist");
+    app.use(express.static(dist));
+    app.get(["/", "/login", "/register", "/interview/:interviewId"], (req, res) => {
+        res.sendFile(path.join(dist, "index.html"));
+    });
+}
 
 module.exports = app;
